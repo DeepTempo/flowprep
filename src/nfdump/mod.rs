@@ -437,12 +437,112 @@ fn read_ipv4(c: &mut std::io::Cursor<&[u8]>) -> Result<IpAddr> {
     Ok(IpAddr::V4(Ipv4Addr::from(c.read_u32::<LittleEndian>()?)))
 }
 
+// nfdump stores `uint64_t addr[2]`: high half first, each half in host (LE) order.
 fn read_ipv6(c: &mut std::io::Cursor<&[u8]>) -> Result<IpAddr> {
-    Ok(IpAddr::V6(Ipv6Addr::from(c.read_u128::<LittleEndian>()?)))
+    let hi = c.read_u64::<LittleEndian>()? as u128;
+    let lo = c.read_u64::<LittleEndian>()? as u128;
+    Ok(IpAddr::V6(Ipv6Addr::from((hi << 64) | lo)))
+}
+
+/// In-memory nfdump files for tests, laid out the way nfdump writes them.
+#[cfg(test)]
+pub(crate) mod testutil {
+    use std::net::Ipv6Addr;
+
+    /// nfdump's `uint64_t addr[2]`: network-order halves, each stored host (LE) order.
+    pub fn nfdump_v6(a: Ipv6Addr) -> [u8; 16] {
+        let b = a.octets();
+        let hi = u64::from_be_bytes(b[..8].try_into().unwrap());
+        let lo = u64::from_be_bytes(b[8..].try_into().unwrap());
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&hi.to_le_bytes());
+        out[8..].copy_from_slice(&lo.to_le_bytes());
+        out
+    }
+
+    fn block(num_records: u32, records: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&num_records.to_le_bytes());
+        b.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        b.extend_from_slice(&[0u8; 4]); // id, flags
+        b.extend_from_slice(records);
+        b
+    }
+
+    /// A plain V2 (nfdump 1.7+) file holding one V3 record with an IPv6 extension.
+    pub fn v3_ipv6_file(src: Ipv6Addr, dst: Ipv6Addr) -> Vec<u8> {
+        let mut generic = Vec::new();
+        for v in [1_700_000_000_000u64, 1_700_000_001_000, 0, 3, 180] {
+            generic.extend_from_slice(&v.to_le_bytes());
+        }
+        generic.extend_from_slice(&546u16.to_le_bytes());
+        generic.extend_from_slice(&547u16.to_le_bytes());
+        generic.extend_from_slice(&[17, 0, 0, 0]); // proto, tcpFlags, fwdStatus, srcTos
+
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&0x000bu16.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes()); // size, patched below
+        rec.extend_from_slice(&2u16.to_le_bytes()); // numElements
+        rec.extend_from_slice(&[0, 0, 0, 0, 0, 9]); // engine type/id, exporter, flags, nfversion
+        rec.extend_from_slice(&1u16.to_le_bytes());
+        rec.extend_from_slice(&(4 + generic.len() as u16).to_le_bytes());
+        rec.extend_from_slice(&generic);
+        rec.extend_from_slice(&3u16.to_le_bytes());
+        rec.extend_from_slice(&36u16.to_le_bytes());
+        rec.extend_from_slice(&nfdump_v6(src));
+        rec.extend_from_slice(&nfdump_v6(dst));
+        let size = rec.len() as u16;
+        rec[2..4].copy_from_slice(&size.to_le_bytes());
+
+        let data = block(1, &rec);
+        let mut f = Vec::new();
+        f.extend_from_slice(&0xa50cu16.to_le_bytes());
+        f.extend_from_slice(&2u16.to_le_bytes());
+        f.extend_from_slice(&[0u8; 4 + 8]); // nf_version, created
+        f.push(0); // compression: plain
+        f.extend_from_slice(&[0u8; 1 + 2 + 4]); // encryption, appendix_blocks, unused
+        f.extend_from_slice(&(40 + data.len() as u64).to_le_bytes()); // off_appendix
+        f.extend_from_slice(&(data.len() as u32).to_le_bytes()); // block_size
+        f.extend_from_slice(&1u32.to_le_bytes()); // num_blocks
+        f.extend_from_slice(&data);
+        f
+    }
+
+    /// A plain V1 (nfdump 1.6) file holding one IPv6 common record.
+    pub fn v1_ipv6_file(src: Ipv6Addr, dst: Ipv6Addr) -> Vec<u8> {
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&0x000au16.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes()); // size, patched below
+        rec.extend_from_slice(&0x0001u16.to_le_bytes()); // flags: IPv6
+        rec.extend_from_slice(&0u16.to_le_bytes()); // ext_map
+        rec.extend_from_slice(&[0u8; 4]); // msec_first, msec_last
+        rec.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        rec.extend_from_slice(&1_700_000_001u32.to_le_bytes());
+        rec.extend_from_slice(&[0, 0, 17, 0]); // fwd_status, tcp_flags, prot, tos
+        rec.extend_from_slice(&546u16.to_le_bytes());
+        rec.extend_from_slice(&547u16.to_le_bytes());
+        rec.extend_from_slice(&[0u8; 4]); // exporter_sysid, biFlowDir, flowEndReason
+        rec.extend_from_slice(&nfdump_v6(src));
+        rec.extend_from_slice(&nfdump_v6(dst));
+        rec.extend_from_slice(&3u32.to_le_bytes());
+        rec.extend_from_slice(&180u32.to_le_bytes());
+        let size = rec.len() as u16;
+        rec[2..4].copy_from_slice(&size.to_le_bytes());
+
+        let mut f = Vec::new();
+        f.extend_from_slice(&0xa50cu16.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes()); // flags: plain
+        f.extend_from_slice(&1u32.to_le_bytes()); // num_blocks
+        f.extend_from_slice(&[0u8; 128 + 136]); // ident, stat record
+        f.extend_from_slice(&block(1, &rec));
+        f
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::testutil::{nfdump_v6, v1_ipv6_file, v3_ipv6_file};
     use super::*;
     use std::io::Cursor;
 
@@ -564,5 +664,39 @@ mod tests {
         // Magic + version only, then nothing: header read must fail loudly.
         let buf = [0x0c, 0xa5, 0x02, 0x00];
         assert!(NfdumpFlowReader::new(Cursor::new(&buf[..])).is_err());
+    }
+
+    // Halves differ and every byte within a half is distinct, so a half swap or a
+    // per-half byte-order mistake cannot round-trip by accident.
+    const SRC6: &str = "2001:db8:1234:5678:9abc:def0:1357:2468";
+    const DST6: &str = "fe80::200:5eff:fe00:5301";
+
+    #[test]
+    fn nfdump_v6_matches_nfdump_on_disk_bytes() {
+        let ff02: Ipv6Addr = "ff02::1:2".parse().unwrap();
+        assert_eq!(
+            nfdump_v6(ff02),
+            [0, 0, 0, 0, 0, 0, 0x02, 0xff, 0x02, 0, 0x01, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn v3_ipv6_extension_decodes_addresses() {
+        let (src, dst): (Ipv6Addr, Ipv6Addr) = (SRC6.parse().unwrap(), DST6.parse().unwrap());
+        let flows = read_all(&v3_ipv6_file(src, dst)).unwrap();
+        assert_eq!(flows.len(), 1);
+        assert_eq!((flows[0].src_ip, flows[0].dst_ip), (src.into(), dst.into()));
+        assert_eq!((flows[0].src_port, flows[0].dst_port), (546, 547));
+        assert_eq!((flows[0].fwd_pkts, flows[0].fwd_bytes), (3, 180));
+    }
+
+    #[test]
+    fn v1_ipv6_common_record_decodes_addresses() {
+        let (src, dst): (Ipv6Addr, Ipv6Addr) = (SRC6.parse().unwrap(), DST6.parse().unwrap());
+        let flows = read_all(&v1_ipv6_file(src, dst)).unwrap();
+        assert_eq!(flows.len(), 1);
+        assert_eq!((flows[0].src_ip, flows[0].dst_ip), (src.into(), dst.into()));
+        assert_eq!((flows[0].src_port, flows[0].dst_port), (546, 547));
+        assert_eq!((flows[0].fwd_pkts, flows[0].fwd_bytes), (3, 180));
     }
 }
