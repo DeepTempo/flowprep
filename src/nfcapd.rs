@@ -122,4 +122,19 @@ mod tests {
         f.last_ms = f.first_ms - 5; // pathological ordering
         assert_eq!(to_canonical(&f).flow_dur, 0.0);
     }
+
+    #[test]
+    fn ipv6_stringifies_in_compressed_form() {
+        use crate::nfdump::testutil::v3_ipv6_file;
+        let file = v3_ipv6_file(
+            "fe80::200:5eff:fe00:5301".parse().unwrap(),
+            "ff02::1:2".parse().unwrap(),
+        );
+        let mut r = NfdumpFlowReader::new(std::io::Cursor::new(file)).unwrap();
+        let c = to_canonical(&r.next_flow().unwrap().unwrap());
+        assert_eq!(
+            (c.src_ip.as_str(), c.dest_ip.as_str()),
+            ("fe80::200:5eff:fe00:5301", "ff02::1:2")
+        );
+    }
 }
